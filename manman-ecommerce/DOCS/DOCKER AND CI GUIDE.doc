@@ -1,0 +1,719 @@
+# EZShopping: Docker, Git and CI Guide
+
+A step-by-step record of how the EZShopping project (`manman-ecommerce` frontend + `manman-ecommerce-backend`) was moved into Docker, tested, pushed to GitHub, and given a CI check.
+
+> **Note:** The config files in this guide are **reference examples**. Your real files may differ slightly (ports, folder names, variable names). Compare them with yours and keep what already works.
+
+---
+
+## Contents
+
+1. [What you end up with](#1-what-you-end-up-with)
+2. [Project layout](#2-project-layout)
+3. [Prepare the environment variables](#3-prepare-the-environment-variables)
+4. [Make the frontend use one API address](#4-make-the-frontend-use-one-api-address)
+5. [Write the Dockerfiles](#5-write-the-dockerfiles)
+6. [Write the nginx config](#6-write-the-nginx-config)
+7. [Write docker-compose.yml](#7-write-docker-composeyml)
+8. [Build and start everything](#8-build-and-start-everything)
+9. [Restore the database from a backup](#9-restore-the-database-from-a-backup)
+10. [Test the app in Docker](#10-test-the-app-in-docker)
+11. [Scale the backend (load balancing)](#11-scale-the-backend-load-balancing)
+12. [Push the project to GitHub](#12-push-the-project-to-github)
+13. [Add CI with GitHub Actions](#13-add-ci-with-github-actions)
+14. [Troubleshooting](#14-troubleshooting)
+15. [Next: deploy](#15-next-deploy)
+16. [Command cheat sheet](#16-command-cheat-sheet)
+
+---
+
+## 1. What you end up with
+
+Three containers started by one command:
+
+| Container | What it does | Reachable from |
+|-----------|--------------|----------------|
+| `db` | PostgreSQL database. Data is stored in the `pgdata` volume. | Inside Docker only |
+| `backend` | Node + Express + Prisma API on port `5010`. | Inside Docker only (no published port) |
+| `nginx` | Serves the built React site and forwards `/api` requests to the backend. | **http://localhost** (port 80) |
+
+How a request flows:
+
+```
+Browser  ->  nginx (port 80)  ->  /          -> React files
+                              ->  /api/...   -> backend:5010  ->  db
+```
+
+nginx is a **reverse proxy** first. It becomes a **load balancer** when more than one backend copy runs.
+
+---
+
+## 2. Project layout
+
+Your git root is the folder that contains `docker-compose.yml`:
+
+```
+manman-ecommerce-with-frontend-and-backend/     <- git root
+├── .github/
+│   └── workflows/
+│       └── ci.yml
+├── manman-ecommerce/                            <- frontend (React + Vite)
+│   ├── Dockerfile and .dockerignore
+│   ├── nginx.conf
+│   └── src/
+├── manman-ecommerce-backend/                    <- backend (Express + Prisma)
+│   ├── Dockerfile and .dockerignore
+│   └── prisma/
+├── .env                                         <- real secrets (NOT in git)
+├── .env.example                                 <- fake values (in git)
+├── .gitignore
+└── docker-compose.yml
+```
+
+---
+
+## 3. Prepare the environment variables
+
+### Step 1. Create `.env` in the git root
+
+```env
+DB_USER=ezuser
+DB_PASSWORD=choose_a_strong_password
+DB_NAME=ezshopping
+JWT_SECRET=a_long_random_string
+GOOGLE_CLIENT_ID=your_google_client_id
+GOOGLE_CLIENT_SECRET=your_google_client_secret
+```
+
+### Step 2. Create `.env.example` (safe to commit)
+
+Same names, **no real values**:
+
+```env
+DB_USER=
+DB_PASSWORD=
+DB_NAME=
+JWT_SECRET=
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+```
+
+### Step 3. Create `.gitignore` in the git root
+
+```gitignore
+.env
+*.env
+!.env.example
+node_modules/
+dist/
+*.backup
+pgdata/
+```
+
+> **Warning:** Never commit `.env` or a database backup. If a real secret is ever pushed, deleting the file is not enough. It stays in git history, so you must **rotate the secret** (create a new JWT secret, database password, and Google client secret).
+
+---
+
+## 4. Make the frontend use one API address
+
+The frontend must not hard-code `http://localhost:5010`. In Docker, requests go through nginx at `/api`.
+
+### Step 1. Define one constant per file that calls the API
+
+Put this below the imports and outside the component:
+
+```tsx
+const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:5010";
+```
+
+### Step 2. Use it in every request
+
+```tsx
+// before
+const response = await axios.get<ApiProduct[]>("http://localhost:5010/products");
+
+// after
+const response = await axios.get<ApiProduct[]>(`${API_URL}/products`);
+```
+
+```tsx
+// before
+image: product.image_type ? `http://localhost:5010/products/${product.id}/image` : undefined,
+
+// after
+image: product.image_type ? `${API_URL}/products/${product.id}/image` : undefined,
+```
+
+### Step 3. Find every leftover hard-coded address
+
+In VS Code press `Ctrl+Shift+F`, search for `localhost:5010`, and fix each result the same way.
+
+### Where the value comes from
+
+| Where you run it | `VITE_API_URL` is | Result |
+|------------------|-------------------|--------|
+| Docker | `/api` (set at build time in the Dockerfile) | `/api/products`, forwarded by nginx |
+| `npm run dev` | Your frontend `.env`, or the fallback | `http://localhost:5010/products` |
+
+The `??` fallback only applies when the variable is **missing**. It never overrides `/api` in Docker.
+
+> **Tip:** Use the same constant name (`API_URL`) in every file so the code stays consistent.
+
+---
+
+## 5. Write the Dockerfiles
+
+### Backend: `manman-ecommerce-backend/Dockerfile`
+
+```dockerfile
+FROM node:20-alpine
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm ci
+
+COPY . .
+RUN npx prisma generate
+
+EXPOSE 5010
+CMD ["npm", "start"]
+```
+
+It installs packages, generates the Prisma client, and starts the server. Use the start command your project already has.
+
+### Frontend: `manman-ecommerce/Dockerfile`
+
+```dockerfile
+# Stage 1: build the React app
+FROM node:20-alpine AS build
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm ci
+
+COPY . .
+ARG VITE_API_URL=/api
+ENV VITE_API_URL=$VITE_API_URL
+RUN npm run build
+
+# Stage 2: serve it with nginx
+FROM nginx:alpine
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 80
+```
+
+`npm run build` also compiles TypeScript, so a type error stops the build. That is useful, because CI catches it too.
+
+---
+
+## 6. Write the nginx config
+
+File: `manman-ecommerce/nginx.conf`
+
+```nginx
+# Rate limit zone. Must be at the top level, above "server".
+limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+
+server {
+    listen 80;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # API: forward /api/... to the backend
+    location /api/ {
+        # Docker's built-in DNS. Re-resolves "backend" so scaled copies are found.
+        resolver 127.0.0.11 valid=10s;
+        set $backend http://backend:5010;
+
+        # Remove the /api prefix before sending to the backend
+        rewrite ^/api/(.*)$ /$1 break;
+
+        limit_req zone=api burst=100 nodelay;
+
+        proxy_pass $backend;
+        proxy_next_upstream error timeout http_502 http_503;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # React single-page app: unknown paths (like /cart) load index.html
+    location / {
+        try_files $uri /index.html;
+    }
+}
+```
+
+What the important lines do:
+
+| Line | Purpose |
+|------|---------|
+| `resolver 127.0.0.11` + `set $backend` | nginx looks up `backend` again for each request. Docker returns every copy's address. |
+| `limit_req_zone ... rate=10r/s` | Allows about 10 requests per second per visitor. |
+| `burst=100` | Lets a page full of product images load without hitting the limit. |
+| `proxy_next_upstream` | Retries another backend copy if one fails. |
+| `try_files $uri /index.html` | Fixes 404 errors when you refresh `/cart` or `/checkout`. |
+
+> **Warning:** A broken `limit_req_zone` line stops nginx from starting. Check the logs with `docker compose logs nginx`.
+
+---
+
+## 7. Write docker-compose.yml
+
+File: `docker-compose.yml` in the git root.
+
+```yaml
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./manman-ecommerce-backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@db:5432/${DB_NAME}
+      JWT_SECRET: ${JWT_SECRET}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID}
+    depends_on:
+      db:
+        condition: service_healthy
+    # No "ports:" on purpose, so several copies can run side by side.
+
+  nginx:
+    build:
+      context: ./manman-ecommerce
+      args:
+        VITE_API_URL: /api
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
+```
+
+Key points:
+
+- The database has a **healthcheck**, and the backend waits for it.
+- The backend has **no published port**. Only nginx is reachable from your browser.
+- The `pgdata` volume keeps your data when containers are removed.
+
+---
+
+## 8. Build and start everything
+
+Run from the git root (the folder with `docker-compose.yml`).
+
+### Step 1. Build and start
+
+```powershell
+docker compose up -d --build
+```
+
+| Part | Meaning |
+|------|---------|
+| `up` | Starts the services in `docker-compose.yml` |
+| `--build` | Rebuilds the images first. Use it after changing code or `nginx.conf`. |
+| `-d` | Detached. Runs in the background. |
+
+Order of events: backend image builds, frontend image builds, `db` starts and becomes healthy, then `backend`, then `nginx`.
+
+### Step 2. Check that all three are running
+
+```powershell
+docker compose ps
+```
+
+`db`, `backend`, and `nginx` should all say **running**.
+
+### Step 3. Check the backend started cleanly
+
+```powershell
+docker compose logs backend
+```
+
+You should see `Server running on http://localhost:5010` and no errors.
+
+---
+
+## 9. Restore the database from a backup
+
+A new Docker database starts **empty**. Fill it with your existing data.
+
+### Step 1. Make or find the backup file
+
+If you don't have one, create it in pgAdmin:
+
+1. Right-click your database, choose **Backup...**
+2. Set **Filename** to a path you will remember.
+3. Set **Format** to **Custom**.
+4. Click **Backup**.
+
+To find an existing one on Windows:
+
+```powershell
+Get-ChildItem -Path C:\Users\User -Recurse -Filter ezshopping.backup -ErrorAction SilentlyContinue | Select-Object FullName
+```
+
+### Step 2. Copy it into the database container
+
+Use the **full path** and quote it:
+
+```powershell
+docker compose cp "C:\Users\User\Documents\ezShopping.backup" db:/tmp/ezshopping.backup
+```
+
+### Step 3. Restore it
+
+```powershell
+docker compose exec db sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --clean --if-exists /tmp/ezshopping.backup'
+```
+
+- The command reads the user and database name from inside the container, so you don't type them.
+- Warnings are normal. Only a **fatal error** matters.
+- If you see `not a valid archive`, your file is plain SQL. Use this instead:
+
+```powershell
+docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /tmp/ezshopping.backup'
+```
+
+### Step 4. Restart the backend
+
+```powershell
+docker compose restart backend
+```
+
+### Step 5. Verify the data is in
+
+PowerShell removes inner quotes, so pass the SQL through stdin:
+
+```powershell
+"SELECT COUNT(*) FROM products;" | docker compose exec -T db sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB'
+```
+
+You should see a count (for example `33`). A count above 0 means the restore worked.
+
+### Alternative: start from an empty database
+
+```powershell
+docker compose exec backend npx prisma db push
+```
+
+Then re-run your product SQL and `uploadImages.ts`. `db push` is fine for local use. For a real server, use `prisma migrate deploy` instead so schema changes are tracked.
+
+---
+
+## 10. Test the app in Docker
+
+Open **http://localhost** and hard refresh with `Ctrl+F5`.
+
+- [ ] Products and pictures show, and search works
+- [ ] Register a new user
+- [ ] Log in
+- [ ] Google login works (add `http://localhost` to **Authorized JavaScript origins** in Google Cloud first)
+- [ ] Add to cart, change quantities, and the cart survives a page refresh
+- [ ] Checkout places an order, and stock goes down
+- [ ] Refreshing `/cart` and `/checkout` does not give a 404
+- [ ] Mobile view works, including the bottom bar
+
+If something fails, see [Troubleshooting](#14-troubleshooting).
+
+---
+
+## 11. Scale the backend (load balancing)
+
+Right now one backend runs, so nothing is balanced yet. To try several copies:
+
+```powershell
+docker compose up -d --scale backend=3
+```
+
+Why it works:
+
+- The backend has no published port, so the copies don't clash.
+- Docker DNS returns every copy's address, and nginx spreads requests across them (round robin).
+- Login stays valid across copies, because the JWT is stateless and all copies share one database.
+
+To watch it:
+
+```powershell
+docker compose logs -f backend
+```
+
+Click around the site, and requests appear in different containers.
+
+> **Note:** On one small server this is mainly a learning exercise. All copies still share one machine and one database, so it adds no real capacity.
+
+---
+
+## 12. Push the project to GitHub
+
+### Step 1. Create an empty repository on GitHub
+
+1. Go to github.com and click **New repository**.
+2. Choose a name (for example `ezshopping`).
+3. Leave **README** and **.gitignore** unchecked.
+4. Click **Create repository**.
+5. Click the green **Code** button and copy the HTTPS URL. It looks like `https://github.com/YOUR_USERNAME/ezshopping.git`.
+
+> **Warning:** `YOUR_USERNAME` is a placeholder. Use your real GitHub username, or you get `Repository not found`.
+
+### Step 2. Initialize git in the git root
+
+```powershell
+git init -b main
+git add .
+git status
+```
+
+### Step 3. Check for problems in `git status`
+
+| Check | Good | Bad |
+|-------|------|-----|
+| Secrets | Only `.env.example` | `.env` or any `*.backup` file |
+| Folders | Many individual files inside both project folders | One single line for `manman-ecommerce` and one for `manman-ecommerce-backend` |
+| CI folder | `.github/workflows/ci.yml` (with the dot) | `github/workflows/ci.yml` (no dot) |
+
+Check secrets with:
+
+```powershell
+git ls-files | findstr /i "\.env \.backup node_modules"
+```
+
+It should print only `.env.example`.
+
+### Fix A: the project folders appear as single entries
+
+A single line per folder means each folder has its own hidden `.git` folder (a nested repository). Git would push only an empty pointer. To fix it:
+
+```powershell
+git rm --cached -f manman-ecommerce manman-ecommerce-backend
+Remove-Item -Recurse -Force manman-ecommerce\.git
+Remove-Item -Recurse -Force manman-ecommerce-backend\.git
+git add .
+git status
+```
+
+> **Note:** This deletes the old local git history inside those two folders. Your code is not touched. Copy the `.git` folders somewhere safe first if you want to keep that history.
+
+### Fix B: the CI folder has no dot
+
+```powershell
+git rm --cached -r github
+Rename-Item github .github
+git add .
+```
+
+### Step 4. Commit
+
+```powershell
+git commit -m "Dockerize EZShopping"
+```
+
+### Step 5. Connect to GitHub and push
+
+```powershell
+git remote add origin https://github.com/YOUR_USERNAME/ezshopping.git
+git remote -v
+git push -u origin main
+```
+
+If you set the wrong URL, fix it with:
+
+```powershell
+git remote set-url origin https://github.com/YOUR_USERNAME/ezshopping.git
+```
+
+The first push may open a browser to sign in. GitHub does not accept account passwords in the terminal, so use the browser sign-in or a personal access token.
+
+### Step 6. Check the repo on GitHub
+
+- Both project folders contain files.
+- `.github/workflows/ci.yml` exists.
+- There is **no** `.env`, **no** `.backup` file, and **no** `node_modules`.
+
+Later pushes only need:
+
+```powershell
+git add .
+git commit -m "Describe your change"
+git push
+```
+
+---
+
+## 13. Add CI with GitHub Actions
+
+### What is CI?
+
+**CI** means **Continuous Integration**. It is a robot that checks your code on every push:
+
+1. GitHub starts a fresh Linux machine.
+2. It downloads your code.
+3. It runs the steps in `ci.yml`.
+4. It shows a **green check** if everything passed, or a **red X** with the error.
+
+It catches a broken build before it reaches your server, and it finds "works on my computer" problems such as a file you forgot to commit.
+
+### Step 1. Create the file
+
+Path: `.github/workflows/ci.yml` in the git root. Create the folder `.github`, then `workflows` inside it. The file name must end in `.yml`.
+
+### Step 2. Example content
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    # Fake values, only so docker compose can read the file.
+    # Real secrets stay on your machine.
+    env:
+      DB_USER: ci
+      DB_PASSWORD: ci
+      DB_NAME: ci
+      JWT_SECRET: ci
+      GOOGLE_CLIENT_ID: ci
+      GOOGLE_CLIENT_SECRET: ci
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate compose file
+        run: docker compose config -q
+
+      - name: Build backend image
+        run: docker compose build backend
+
+      - name: Build frontend image
+        run: docker compose build nginx
+```
+
+What it does:
+
+- Checks that `docker-compose.yml` is valid.
+- Builds the backend image (installs packages, runs `prisma generate`).
+- Builds the frontend image (runs `npm run build`, which also compiles TypeScript).
+
+It uses fake secrets, so your real `.env` never goes to GitHub. It only **builds**. It does not run tests and does not deploy.
+
+### Step 3. Push it
+
+```powershell
+git add .github
+git commit -m "Add CI build"
+git push
+```
+
+### Step 4. Watch it run
+
+1. Open your repo on GitHub.
+2. Click the **Actions** tab.
+3. Wait for a green check next to your commit.
+
+If it goes red, open the run, click the failed step, and read the error.
+
+---
+
+## 14. Troubleshooting
+
+| Problem | Likely cause | Fix |
+|---------|--------------|-----|
+| Blank page or 502 | nginx can't reach the backend, or the config is broken | `docker compose logs nginx` |
+| nginx won't start | Bad line in `nginx.conf` (for example the rate limit zone) | `docker compose logs nginx`, then fix the line shown |
+| API errors | Backend crashed or can't reach the database | `docker compose logs backend` |
+| Requests go to `undefined/products` | `VITE_API_URL` is missing | Add the `??` fallback, then rebuild |
+| Site shows old content | Image not rebuilt, or browser cache | `docker compose up -d --build`, then `Ctrl+F5` |
+| 404 when refreshing `/cart` | Missing SPA fallback | Add `try_files $uri /index.html;` |
+| `relation "products" does not exist` | Database restore didn't run | Repeat [section 9](#9-restore-the-database-from-a-backup) |
+| `cannot find the file specified` on `docker compose cp` | Wrong path | Use the full quoted path to the backup |
+| `not a valid archive` | Backup is plain SQL | Restore with `psql -f` instead of `pg_restore` |
+| COUNT test prints an empty row | PowerShell removed the quotes | Use the stdin version in step 9.5 |
+| Google login fails | Origin not allowed | Add `http://localhost` to Authorized JavaScript origins |
+| `Repository not found` on push | Placeholder or wrong URL, or wrong account | Copy the URL from the **Code** button and use `git remote set-url` |
+| `not a git repository` | Terminal is in the wrong folder | Run `git init -b main` in the git root |
+| CI doesn't start | Folder named `github` instead of `.github` | Rename it, then push |
+
+To read logs for any service:
+
+```powershell
+docker compose logs -f SERVICE_NAME
+```
+
+---
+
+## 15. Next: deploy
+
+You have two main options.
+
+| | VPS + Docker Compose | Vercel + Railway |
+|---|---|---|
+| Uses your Docker setup | Yes, unchanged | No. nginx is dropped and the app is split across two platforms |
+| Extra work | Server setup, domain, HTTPS | CORS or rewrites, env variables, database restore |
+| Keeps nginx `/api` proxy and load balancing | Yes | No |
+| Good for | Learning deployment, full control | A live link fast with little server work |
+
+Google login needs an **HTTPS origin**, and Google rejects plain IP addresses. A VPS setup therefore needs a **domain** (or a free subdomain from a service such as DuckDNS).
+
+### Fix these before a VPS deploy
+
+1. **nginx real IP.** Behind a proxy such as Caddy, nginx sees the proxy's IP for every visitor, so all users share one rate-limit bucket. Add `set_real_ip_from` and `real_ip_header X-Forwarded-For` to `nginx.conf`.
+2. **Database schema.** Use `prisma migrate deploy` on the server, not `prisma db push`.
+3. **`.env.example`.** Add `DATABASE_URL` and `VITE_API_URL` if your setup uses them.
+4. **Secrets.** Use a new strong `JWT_SECRET` in production.
+5. **Network.** Don't publish the database port. Open only ports 80 and 443 in the firewall.
+6. **Backups.** Schedule `pg_dump` backups.
+7. **Google login.** Add your real HTTPS domain to Authorized JavaScript origins.
+
+---
+
+## 16. Command cheat sheet
+
+### Docker
+
+```powershell
+docker compose up -d --build        # build and start everything
+docker compose ps                   # list containers
+docker compose logs -f backend      # follow backend logs
+docker compose logs nginx           # nginx logs
+docker compose restart backend      # restart one service
+docker compose up -d --scale backend=3   # run 3 backend copies
+docker compose down                 # stop and remove containers (data stays in pgdata)
+```
+
+> **Warning:** `docker compose down -v` also deletes the `pgdata` volume, which erases your database.
+
+### Git
+
+```powershell
+git status                          # what changed
+git add .                           # stage everything
+git commit -m "message"             # save a snapshot
+git push                            # upload to GitHub
+git remote -v                       # show the GitHub address
+git ls-files | findstr /i "\.env \.backup node_modules"   # secret check
+```
