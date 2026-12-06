@@ -13,8 +13,8 @@ import categoryRoutes from "./routes/categoryRoutes.ts";
 const app = express();
 const PORT = Number(process.env.PORT) || 5010;
 
-const frontendUrl = process.env.FRONTEND_URL
-  || process.env.VITE_API_URL
+const frontendUrl = process.env.CORS_ORIGIN
+  || process.env.CORS_ORIGINS
   || "http://localhost:5173";
 
 app.use(cors({ origin: frontendUrl }));
