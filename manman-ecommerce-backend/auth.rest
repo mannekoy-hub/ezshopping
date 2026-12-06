@@ -1,0 +1,22 @@
+@baseUrl = http://localhost:5010
+
+###GET THE USER
+POST {{baseUrl}}/auth/register
+Content-Type: application/json
+
+{
+    "username": "koyyy",
+    "email": "koyyy@gmail.com",
+    "password": "2334455667",
+    "confirmPassword": "2334455667"
+}
+
+
+### Test the login
+POST  {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{
+    "username": "koyyy",
+    "password": "2334455667"
+}

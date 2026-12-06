@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    # Fake values, only so docker compose can read the file. Real secrets stay on your machine.
+    env:
+      DB_USER: ci
+      DB_PASSWORD: ci
+      DB_NAME: ci
+      JWT_SECRET: ci
+      GOOGLE_CLIENT_ID: ci
+      GOOGLE_CLIENT_SECRET: ci
+
+    # If your git repo root is a parent folder, uncomment and set the project folder:
+    # defaults:
+    #   run:
+    #     working-directory: manman-ecommerce-with-frontend-and-backend
+
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Check the compose file
+        run: docker compose config -q
+
+      - name: Build the backend and frontend images
+        run: docker compose build
