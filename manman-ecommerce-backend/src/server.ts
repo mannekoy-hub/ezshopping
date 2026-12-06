@@ -13,7 +13,11 @@ import categoryRoutes from "./routes/categoryRoutes.ts";
 const app = express();
 const PORT = Number(process.env.PORT) || 5010;
 
-app.use(cors({ origin: "http://localhost:5173" }));        
+const frontendUrl = process.env.FRONTEND_URL
+  || process.env.VITE_API_URL
+  || "http://localhost:5173";
+
+app.use(cors({ origin: frontendUrl }));
 app.use(express.json()); 
 
 app.use("/auth", authRoutes);
